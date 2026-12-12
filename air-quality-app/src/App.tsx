@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { isVerifiedDomain, getEmailDomain, ENFORCE_DOMAIN_VERIFICATION, VERIFIED_DOMAINS } from "./config/verifiedDomains";
 
 // Deployed Cloudflare proxy URL
 const PROXY_URL = "https://atmopulse.ayushkunkulol5.workers.dev";
@@ -48,14 +49,17 @@ function safeSetLS(key: string, val: any) {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch { }
 }
 
-// Google reCAPTCHA v2 ("I'm not a robot" checkbox).
-// Set VITE_RECAPTCHA_SITE_KEY in .env with your own site key from
-// https://www.google.com/recaptcha/admin/create  (v2 checkbox, domains:
-// atmopulse.web.app + localhost). Without it, Google's official test key is
-// used so the widget still works in dev — but it always passes, so it is
-// NOT bot protection. NOTE: for real protection the token returned by the
-// widget must be verified server-side with your secret key (this static
-// frontend can only gate the UI).
+// Auth policy: the sign-in modal first asks "Gmail or Email?".
+//  • Email path: plain email/password auth, NO captcha — a failing widget
+//    must never lock users out of email login/signup. Gated by password +
+//    verified-domain allowlist (src/config/verifiedDomains.ts).
+//  • Gmail path: reCAPTCHA v2 must be completed before the Google button
+//    is enabled. If the widget script fails to load it fails open with a
+//    Retry (see CaptchaGate) instead of deadlocking Gmail sign-in.
+// Set VITE_RECAPTCHA_SITE_KEY in .env (v2 checkbox). Add EVERY serving
+// origin/domain (e.g. atmopulse.web.app, localhost:5173) both in the
+// reCAPTCHA admin AND in the Google OAuth client's authorized JavaScript
+// origins — a missing origin shows up as "Gmail access blocked".
 const RECAPTCHA_TEST_SITE_KEY = "6LeIxAc1AAAAAKLp2yHOeLLvFby0r6LzjiogcF4-";
 const RECAPTCHA_ENV_KEY = (((import.meta.env.VITE_RECAPTCHA_SITE_KEY as string | undefined) || "")).trim();
 const RECAPTCHA_SITE_KEY = RECAPTCHA_ENV_KEY || RECAPTCHA_TEST_SITE_KEY;
@@ -137,10 +141,15 @@ function useAuth() {
     safeSetLS("aw_users", us);
   };
 
-  const signup = (email: string, pass: string, name: string, captchaVerified?: boolean) => {
-    if (!captchaVerified) return "Please complete the reCAPTCHA verification first";
+  // No captcha gate here (see note at top of file): email login/signup is
+  // decided by required fields + verified-domain allowlist + password.
+  const signup = (email: string, pass: string, name: string) => {
     if (!email || !pass) return "Email and password are required";
     const e = email.trim().toLowerCase();
+    const domain = getEmailDomain(e);
+    if (ENFORCE_DOMAIN_VERIFICATION && (!domain || !isVerifiedDomain(e))) {
+      return `Domain "${domain || "unknown"}" is not verified. Contact support to request access.`;
+    }
     if (users[e]) return "Email already registered";
     const u = {
       email: e, name: name?.trim() || e.split("@")[0], provider: "email",
@@ -151,10 +160,13 @@ function useAuth() {
     return null;
   };
 
-  const login = (email: string, pass: string, captchaVerified?: boolean) => {
-    if (!captchaVerified) return "Please complete the reCAPTCHA verification first";
+  const login = (email: string, pass: string) => {
     if (!email || !pass) return "Email and password are required";
     const e = email.trim().toLowerCase();
+    const domain = getEmailDomain(e);
+    if (ENFORCE_DOMAIN_VERIFICATION && (!domain || !isVerifiedDomain(e))) {
+      return `Domain "${domain || "unknown"}" is not verified. Only verified domains can sign in.`;
+    }
     const u = users[e];
     if (!u) return "Email not found";
     if (u.pass !== pass) return "Incorrect password";
@@ -162,8 +174,15 @@ function useAuth() {
     return null;
   };
 
-  const oauthLogin = (profile: any) => {
-    const e = profile.email?.trim().toLowerCase(); if (!e) return;
+  // Returns an error string (shown in the modal, Gmail screen stays open)
+  // or null on success — never silently "blocks" the user.
+  const oauthLogin = (profile: any): string | null => {
+    const e = profile.email?.trim().toLowerCase();
+    if (!e) return "Could not read your email from Gmail sign-in. Please try again.";
+    const domain = getEmailDomain(e);
+    if (ENFORCE_DOMAIN_VERIFICATION && (!domain || !isVerifiedDomain(e))) {
+      return `Domain "${domain || "unknown"}" is not verified. Only verified domains can sign in.`;
+    }
     const existing = users[e];
     const u = existing
       ? { ...existing, provider: profile.provider, avatar: profile.avatar }
@@ -173,6 +192,7 @@ function useAuth() {
         apiKeys: [{ key: genKey(), name: "Default Key", created: new Date().toISOString(), calls: 0 }]
       };
     persist(u, { ...users, [e]: { ...u, pass: "__oauth__" } });
+    return null;
   };
 
   const logout = () => { setUser(null); try { localStorage.removeItem("aw_user"); } catch { } };
@@ -506,74 +526,6 @@ function ShareCard({ airData, aqi, info, allPolls, cardRef }: {
   );
 }
 
-// Google reCAPTCHA v2 gate — calls onVerified(true, token) once Google
-// returns a token. Parent keeps sign-in (Gmail + email) disabled until then.
-function CaptchaGate({ onVerified }: { onVerified: (ok: boolean, token?: string) => void }) {
-  const widgetRef = useRef<HTMLDivElement>(null);
-  const widgetIdRef = useRef<number | null>(null);
-  const onVerifiedRef = useRef(onVerified);
-  onVerifiedRef.current = onVerified;
-  const [verified, setVerified] = useState(false);
-  const [loadError, setLoadError] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    let poll: any = null;
-
-    const renderWidget = () => {
-      if (cancelled || !widgetRef.current || widgetIdRef.current !== null) return;
-      if (!(window as any).grecaptcha?.render) return;
-      try {
-        widgetIdRef.current = (window as any).grecaptcha.render(widgetRef.current, {
-          sitekey: RECAPTCHA_SITE_KEY,
-          theme: "dark",
-          callback: (token: string) => { setVerified(true); onVerifiedRef.current(true, token); },
-          "expired-callback": () => { setVerified(false); onVerifiedRef.current(false); },
-          "error-callback": () => { setVerified(false); onVerifiedRef.current(false); },
-        });
-      } catch { if (!cancelled) setLoadError(true); }
-    };
-    const whenReady = () => (window as any).grecaptcha?.ready ? (window as any).grecaptcha.ready(renderWidget) : renderWidget();
-
-    if ((window as any).grecaptcha?.render) {
-      whenReady();
-    } else if (!document.getElementById("recaptcha-script")) {
-      const s = document.createElement("script");
-      s.id = "recaptcha-script";
-      s.src = "https://www.google.com/recaptcha/api.js?render=explicit";
-      s.async = true;
-      s.defer = true;
-      s.onload = whenReady;
-      s.onerror = () => { if (!cancelled) setLoadError(true); };
-      document.head.appendChild(s);
-    } else {
-      // Script tag exists (modal reopened) but api.js may not be loaded yet.
-      poll = setInterval(() => { if ((window as any).grecaptcha?.render) { clearInterval(poll); whenReady(); } }, 200);
-      setTimeout(() => { clearInterval(poll); if (!cancelled && widgetIdRef.current === null) setLoadError(true); }, 10000);
-    }
-
-    return () => {
-      cancelled = true;
-      if (poll) clearInterval(poll);
-      try {
-        if (widgetIdRef.current !== null && (window as any).grecaptcha?.remove) (window as any).grecaptcha.remove(widgetIdRef.current);
-      } catch { }
-      widgetIdRef.current = null;
-    };
-  }, []);
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
-      <div className="recaptcha-scale" style={{ width: 304, maxWidth: "100%", minHeight: 78, display: "flex", justifyContent: "center" }}>
-        <div ref={widgetRef} />
-      </div>
-      {loadError && <div style={{ color: "#f87171", fontSize: 11, textAlign: "center" }}>Failed to load reCAPTCHA. Check your connection / ad-blocker and reopen sign-in.</div>}
-      {!loadError && verified && <div style={{ color: "#22c55e", fontSize: 11, fontWeight: 600 }}>✓ Verified — you can now sign in</div>}
-      {USING_RECAPTCHA_TEST_KEY && <div style={{ color: "#eab308", fontSize: 10, textAlign: "center" }}>Dev test key in use — set VITE_RECAPTCHA_SITE_KEY for real reCAPTCHA</div>}
-    </div>
-  );
-}
-
 function ShareButton({ airData, aqi, info, allPolls, isMobile }: {
   airData: any; aqi: number; info: any; allPolls: Record<string, number>; isMobile: boolean;
 }) {
@@ -735,65 +687,231 @@ function ShareButton({ airData, aqi, info, allPolls, isMobile }: {
   );
 }
 
+// Google reCAPTCHA v2 widget — used ONLY on the Gmail sign-in path.
+// Reports a status to the parent instead of a hard pass/fail:
+//   "pending"     — widget loaded, waiting for the user to tick the box
+//   "verified"    — Google returned a token
+//   "unavailable" — widget could not load (ad-blocker, network, timeout).
+//                   Parent fails OPEN in this state (with a Retry shown
+//                   here) — a blocked third-party script must never
+//                   deadlock Gmail sign-in.
+type CaptchaStatus = "pending" | "verified" | "unavailable";
+
+function CaptchaGate({ onStatus }: { onStatus: (status: CaptchaStatus, token?: string) => void }) {
+  const widgetRef = useRef<HTMLDivElement>(null);
+  const widgetIdRef = useRef<number | null>(null);
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+  const [verified, setVerified] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    let poll: any = null;
+
+    // Fail open: script blocked / slow / render never happened → let the
+    // user continue with Gmail (parent still enforces verified domain).
+    const failOpen = () => {
+      if (cancelled) return;
+      clearTimeout(safetyTimer);
+      setLoadError(true);
+      onStatusRef.current("unavailable");
+    };
+    // Safety net for every path (fresh script, reopened modal, onload that
+    // fires before grecaptcha is ready): if no widget rendered in 10s,
+    // stop waiting in limbo and fail open.
+    const safetyTimer = setTimeout(() => { if (!cancelled && widgetIdRef.current === null) failOpen(); }, 10000);
+
+    const renderWidget = () => {
+      if (cancelled || !widgetRef.current || widgetIdRef.current !== null) return;
+      if (!(window as any).grecaptcha?.render) return;
+      try {
+        widgetIdRef.current = (window as any).grecaptcha.render(widgetRef.current, {
+          sitekey: RECAPTCHA_SITE_KEY,
+          theme: "dark",
+          callback: (token: string) => { clearTimeout(safetyTimer); setVerified(true); onStatusRef.current("verified", token); },
+          "expired-callback": () => { setVerified(false); onStatusRef.current("pending"); },
+          "error-callback": () => { setVerified(false); onStatusRef.current("pending"); },
+        });
+        clearTimeout(safetyTimer);
+      } catch { failOpen(); }
+    };
+    const whenReady = () => (window as any).grecaptcha?.ready ? (window as any).grecaptcha.ready(renderWidget) : renderWidget();
+
+    if ((window as any).grecaptcha?.render) {
+      whenReady();
+    } else if (!document.getElementById("recaptcha-script")) {
+      const s = document.createElement("script");
+      s.id = "recaptcha-script";
+      s.src = "https://www.google.com/recaptcha/api.js?render=explicit";
+      s.async = true;
+      s.defer = true;
+      s.onload = whenReady;
+      s.onerror = failOpen;
+      document.head.appendChild(s);
+    } else {
+      // Script tag exists (modal reopened) but api.js may not be loaded yet.
+      poll = setInterval(() => { if ((window as any).grecaptcha?.render) { clearInterval(poll); whenReady(); } }, 200);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimeout(safetyTimer);
+      if (poll) clearInterval(poll);
+      try {
+        if (widgetIdRef.current !== null && (window as any).grecaptcha?.remove) (window as any).grecaptcha.remove(widgetIdRef.current);
+      } catch { }
+      widgetIdRef.current = null;
+    };
+  }, [attempt]);
+
+  const retry = () => {
+    // Drop the blocked/failed script tag so the effect re-fetches api.js.
+    document.getElementById("recaptcha-script")?.remove();
+    try {
+      if (widgetIdRef.current !== null && (window as any).grecaptcha?.remove) (window as any).grecaptcha.remove(widgetIdRef.current);
+    } catch { }
+    widgetIdRef.current = null;
+    if (widgetRef.current) widgetRef.current.innerHTML = "";
+    setVerified(false);
+    setLoadError(false);
+    onStatusRef.current("pending");
+    setAttempt(a => a + 1);
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+      <div className="recaptcha-scale" style={{ width: 304, maxWidth: "100%", minHeight: 78, display: "flex", justifyContent: "center" }}>
+        <div ref={widgetRef} />
+      </div>
+      {loadError && (
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+          <div style={{ color: "#eab308", fontSize: 11, textAlign: "center", lineHeight: 1.5 }}>
+            ⚠ reCAPTCHA couldn't load (ad-blocker / network). You can still continue below.
+          </div>
+          <button onClick={retry} style={{ background: "#0f172a", border: "1px solid #1e3a5f", borderRadius: 8, color: "#60a5fa", padding: "5px 14px", cursor: "pointer", fontSize: 11, fontWeight: 600 }}>⟳ Retry reCAPTCHA</button>
+        </div>
+      )}
+      {!loadError && verified && <div style={{ color: "#22c55e", fontSize: 11, fontWeight: 600 }}>✓ Verified — you can now continue with Gmail</div>}
+      {USING_RECAPTCHA_TEST_KEY && <div style={{ color: "#eab308", fontSize: 10, textAlign: "center" }}>Dev test key in use — set VITE_RECAPTCHA_SITE_KEY for real reCAPTCHA</div>}
+    </div>
+  );
+}
+
+// Sign-in modal. Step 1 asks how the user wants to sign in:
+//   "Gmail" → reCAPTCHA first, then Google sign-in (verified-domain check applies)
+//   "Email" → email/password form, NO captcha (verified-domain check applies)
+// A ← button on either path returns to the choice screen.
 function AuthModal({ onClose, auth }: { onClose: () => void; auth: any }) {
+  const [method, setMethod] = useState<"choose" | "email" | "gmail">("choose");
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [pass, setPass] = useState("");
   const [name, setName] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  const [captchaVerified, setCaptchaVerified] = useState(false);
-  const captchaVerifiedRef = useRef(false);
-  const captchaTokenRef = useRef<string | undefined>(undefined);
-  const handleCaptchaVerified = (ok: boolean, token?: string) => {
-    setCaptchaVerified(ok);
-    captchaVerifiedRef.current = ok;
-    captchaTokenRef.current = ok ? token : undefined;
+
+  // Gmail path only: reCAPTCHA must be completed before Google sign-in.
+  const [captchaStatus, setCaptchaStatus] = useState<CaptchaStatus>("pending");
+  const captchaStatusRef = useRef<CaptchaStatus>("pending");
+  const handleCaptchaStatus = (status: CaptchaStatus) => {
+    setCaptchaStatus(status);
+    captchaStatusRef.current = status;
   };
+
   const gBtnId = "aw-google-btn";
   const { initButton } = useGoogleGSI((profile) => {
-    if (!captchaVerifiedRef.current) { setErr("Please complete the reCAPTCHA verification first"); return; }
-    auth.oauthLogin(profile); onClose();
+    if (captchaStatusRef.current === "pending") { setErr("Please complete the reCAPTCHA verification first"); return; }
+    const e = auth.oauthLogin(profile);
+    if (e) { setErr(e); return; }
+    onClose();
   });
-  useEffect(() => { const t = setTimeout(() => initButton(gBtnId), 150); return () => clearTimeout(t); }, [initButton]);
+  // (Re)render the Google button whenever the Gmail screen is shown.
+  useEffect(() => {
+    if (method !== "gmail") return;
+    const t = setTimeout(() => initButton(gBtnId), 150);
+    return () => clearTimeout(t);
+  }, [method, initButton]);
+
+  const chooseGmail = () => { setErr(""); setCaptchaStatus("pending"); captchaStatusRef.current = "pending"; setMethod("gmail"); };
+  const chooseEmail = () => { setErr(""); setMethod("email"); };
+  const backToChoose = () => { setErr(""); setMethod("choose"); };
 
   const submit = async () => {
     setErr("");
-    if (!captchaVerified) { setErr("Please complete the reCAPTCHA verification first"); return; }
     if (!email || !pass) { setErr("All fields required"); return; } setBusy(true);
     await new Promise(r => setTimeout(r, 80));
-    const e = mode === "login" ? auth.login(email, pass, captchaVerified) : auth.signup(email, pass, name, captchaVerified);
+    const e = mode === "login" ? auth.login(email, pass) : auth.signup(email, pass, name);
     setBusy(false); if (e) setErr(e); else onClose();
   };
 
   const inp: React.CSSProperties = { background: "#0a0a14", border: "1px solid #1e2035", borderRadius: 10, color: "#e2e8f0", padding: "11px 14px", fontSize: 14, outline: "none", width: "100%", fontFamily: "inherit", boxSizing: "border-box" };
+  const squareBtn: React.CSSProperties = { background: "#1a1a2e", border: "none", borderRadius: 8, color: "#6b7280", fontSize: 16, cursor: "pointer", width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
+  const domainNote = ENFORCE_DOMAIN_VERIFICATION ? (
+    <div style={{ fontSize: 11, color: "#6b7280", marginTop: 8, lineHeight: 1.5, background: "#0a0a14", border: "1px solid #1e2035", borderRadius: 8, padding: "8px 10px" }}>
+      <span style={{ color: "#60a5fa", fontWeight: 600 }}>Verified domains only:</span> {VERIFIED_DOMAINS.join(", ")}
+    </div>
+  ) : null;
+  const errBox = err ? <div style={{ color: "#f87171", fontSize: 12, marginTop: 10, background: "#1c0505", padding: "8px 12px", borderRadius: 8 }}>{err}</div> : null;
+  const title = method === "choose" ? "Sign in to AtmoPulse" : method === "gmail" ? "Continue with Gmail" : mode === "login" ? "Welcome back" : "Create account";
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.88)", backdropFilter: "blur(8px)", zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onMouseDown={e => { e.preventDefault(); onClose(); }}>
       <div style={{ background: "#0d0d1f", border: "1px solid #1e2035", borderRadius: 24, padding: 32, width: "100%", maxWidth: 400, boxShadow: "0 40px 100px rgba(0,0,0,.9)" }} onMouseDown={e => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
-          <div style={{ fontSize: 20, fontWeight: 800, color: "#e2e8f0" }}>{mode === "login" ? "Welcome back" : "Create account"}</div>
-          <button onClick={onClose} style={{ background: "#1a1a2e", border: "none", borderRadius: 8, color: "#6b7280", fontSize: 16, cursor: "pointer", width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center" }}>✕</button>
+          <div style={{ fontSize: 20, fontWeight: 800, color: "#e2e8f0" }}>{title}</div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            {method !== "choose" && <button onClick={backToChoose} title="Choose another sign-in method" style={squareBtn}>←</button>}
+            <button onClick={onClose} style={squareBtn}>✕</button>
+          </div>
         </div>
-        <CaptchaGate onVerified={handleCaptchaVerified} />
-        <div style={{ marginBottom: 20, marginTop: 16, opacity: captchaVerified ? 1 : 0.4, pointerEvents: captchaVerified ? "auto" as const : "none" as const, transition: "opacity .2s" }} title={!captchaVerified ? "Complete reCAPTCHA first" : ""}><div id={gBtnId} style={{ width: "100%", minHeight: 44, display: "flex", alignItems: "center", justifyContent: "center", borderRadius: 12, overflow: "hidden" }} /></div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}><div style={{ flex: 1, height: 1, background: "#1e2035" }} /><span style={{ fontSize: 11, color: "#374151" }}>or email</span><div style={{ flex: 1, height: 1, background: "#1e2035" }} /></div>
-        <div style={{ display: "flex", gap: 4, background: "#06060f", borderRadius: 10, padding: 4, marginBottom: 14 }}>
-          {["login", "signup"].map(m => <button key={m} onClick={() => { setMode(m); setErr(""); }} style={{ flex: 1, background: mode === m ? "#1e2035" : "transparent", border: "none", borderRadius: 8, color: mode === m ? "#e2e8f0" : "#4b5563", padding: "8px", cursor: "pointer", fontSize: 13, fontWeight: mode === m ? 700 : 400, transition: "all .2s" }}>{m === "login" ? "🔑 Sign In" : "✨ Sign Up"}</button>)}
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {mode === "signup" && <input placeholder="Your name" value={name} onChange={e => setName(e.target.value)} style={inp} />}
-          <input placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} type="email" style={inp} autoComplete="email" />
-          <input placeholder="Password" value={pass} onChange={e => setPass(e.target.value)} type="password" style={inp} autoComplete={mode === "login" ? "current-password" : "new-password"} onKeyDown={e => e.key === "Enter" && submit()} />
-        </div>
-        {err && <div style={{ color: "#f87171", fontSize: 12, marginTop: 10, background: "#1c0505", padding: "8px 12px", borderRadius: 8 }}>{err}</div>}
-        <button onClick={submit} disabled={busy || !captchaVerified} style={{ marginTop: 14, width: "100%", background: (busy || !captchaVerified) ? "#1e3a5f" : "linear-gradient(135deg,#3b82f6,#1d4ed8)", border: "none", borderRadius: 12, color: "white", padding: "12px", cursor: (busy || !captchaVerified) ? "not-allowed" : "pointer", fontSize: 15, fontWeight: 700, transition: "background .2s", opacity: captchaVerified ? 1 : 0.6 }}>
-          {busy ? "..." : !captchaVerified ? "Complete reCAPTCHA to continue" : mode === "login" ? "Sign In →" : "Create Account →"}
-        </button>
+
+        {method === "choose" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ fontSize: 13, color: "#6b7280", lineHeight: 1.6 }}>Login with Gmail or Email — choose how you want to sign in:</div>
+            <button onClick={chooseGmail} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10, background: "#ffffff", border: "1px solid #dadce0", borderRadius: 12, color: "#3c4043", padding: "12px", cursor: "pointer", fontSize: 15, fontWeight: 600, fontFamily: "inherit" }}>
+              <span style={{ fontSize: 17, fontWeight: 900, color: "#4285F4" }}>G</span> Continue with Gmail
+            </button>
+            <button onClick={chooseEmail} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10, background: "linear-gradient(135deg,#3b82f6,#1d4ed8)", border: "none", borderRadius: 12, color: "white", padding: "12px", cursor: "pointer", fontSize: 15, fontWeight: 700, fontFamily: "inherit" }}>
+              ✉️ Continue with Email
+            </button>
+            {domainNote}
+          </div>
+        )}
+
+        {method === "gmail" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ fontSize: 13, color: "#6b7280", lineHeight: 1.6 }}>Complete the reCAPTCHA check below, then continue with your Gmail account.</div>
+            <CaptchaGate onStatus={handleCaptchaStatus} />
+            <div style={{ opacity: captchaStatus === "pending" ? 0.4 : 1, pointerEvents: captchaStatus === "pending" ? "none" as const : "auto" as const, transition: "opacity .2s" }} title={captchaStatus === "pending" ? "Complete reCAPTCHA first" : ""}><div id={gBtnId} style={{ width: "100%", minHeight: 44, display: "flex", alignItems: "center", justifyContent: "center", borderRadius: 12, overflow: "hidden" }} /></div>
+            {errBox}
+            {domainNote}
+          </div>
+        )}
+
+        {method === "email" && (
+          <>
+            <div style={{ display: "flex", gap: 4, background: "#06060f", borderRadius: 10, padding: 4, marginBottom: 14 }}>
+              {["login", "signup"].map(m => <button key={m} onClick={() => { setMode(m); setErr(""); }} style={{ flex: 1, background: mode === m ? "#1e2035" : "transparent", border: "none", borderRadius: 8, color: mode === m ? "#e2e8f0" : "#4b5563", padding: "8px", cursor: "pointer", fontSize: 13, fontWeight: mode === m ? 700 : 400, transition: "all .2s" }}>{m === "login" ? "🔑 Sign In" : "✨ Sign Up"}</button>)}
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {mode === "signup" && <input placeholder="Your name" value={name} onChange={e => setName(e.target.value)} style={inp} />}
+              <input placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} type="email" style={inp} autoComplete="email" />
+              <input placeholder="Password" value={pass} onChange={e => setPass(e.target.value)} type="password" style={inp} autoComplete={mode === "login" ? "current-password" : "new-password"} onKeyDown={e => e.key === "Enter" && submit()} />
+            </div>
+            {domainNote}
+            {errBox}
+            <button onClick={submit} disabled={busy} style={{ marginTop: 14, width: "100%", background: busy ? "#1e3a5f" : "linear-gradient(135deg,#3b82f6,#1d4ed8)", border: "none", borderRadius: 12, color: "white", padding: "12px", cursor: busy ? "not-allowed" : "pointer", fontSize: 15, fontWeight: 700, transition: "background .2s" }}>
+              {busy ? "..." : mode === "login" ? "Sign In →" : "Create Account →"}
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
 }
+
 
 function LiveMap({ lat, lon, city, aqi }: { lat: number | null; lon: number | null; city: string; aqi: number | null }) {
   const ref = useRef<HTMLDivElement>(null), inst = useRef<any>(null), mk = useRef<any>(null);
